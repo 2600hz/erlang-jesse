@@ -48,7 +48,6 @@ setter_test() ->
         end,
   Options = [ {setter_fun, Fun}
             , {validator_options, [use_defaults]}
-            , {default_schema_ver, <<"http://json-schema.org/draft-04/schema#">>}
             ],
 
   [ ?assertEqual({ok, Value}

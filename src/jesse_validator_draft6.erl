@@ -85,8 +85,9 @@
                  ) -> jesse_state:state() | no_return().
 check_value(_, [{?ID_OLD, _} | _], State) ->
   handle_schema_invalid(?wrong_draft6_id_tag, State);
-check_value(Value, [{?REF, RefSchemaURI} | _], State) ->
-  validate_ref(Value, RefSchemaURI, State);
+check_value(Value, [{?REF, RefSchemaURI} | Attrs], State) ->
+  NewState = validate_ref(Value, RefSchemaURI, State),
+  check_value(Value, Attrs, NewState);
 check_value(Value, [{?TYPE, Type} | Attrs], State) ->
   NewState = check_type(Value, Type, State),
   check_value(Value, Attrs, NewState);
@@ -98,7 +99,7 @@ check_value(Value, [{?PROPERTIES, Properties} | Attrs], State) ->
                                         );
                false -> State
              end,
-  check_value(Value, Attrs, NewState);
+  check_value(Attrs, NewState);
 check_value( Value
            , [{?PATTERNPROPERTIES, PatternProperties} | Attrs]
            , State
@@ -110,7 +111,7 @@ check_value( Value
                                                 );
                false -> State
              end,
-  check_value(Value, Attrs, NewState);
+  check_value(Attrs, NewState);
 check_value( Value
            , [{?PROPERTYNAMES, PropertiesSchema} | Attrs]
            , State
@@ -140,7 +141,7 @@ check_value(Value, [{?ITEMS, Items} | Attrs], State) ->
                true  -> check_items(Value, Items, State);
                false -> State
              end,
-  check_value(Value, Attrs, NewState);
+  check_value(Attrs, NewState);
 %% doesn't really do anything, since this attribute will be handled
 %% by the previous function clause if it's presented in the schema
 check_value( Value
@@ -257,7 +258,7 @@ check_value(Value, [{?MULTIPLEOF, Multiple} | Attrs], State) ->
                true  -> check_multiple_of(Value, Multiple, State);
                false -> State
              end,
-  check_value(Value, Attrs, NewState);
+  check_value(Attrs, NewState);
 check_value(Value, [{?MAXPROPERTIES, MaxProperties} | Attrs], State) ->
   NewState = case jesse_lib:is_json_object(Value) of
                true  -> check_max_properties(Value, MaxProperties, State);
@@ -272,13 +273,13 @@ check_value(Value, [{?MINPROPERTIES, MinProperties} | Attrs], State) ->
   check_value(Value, Attrs, NewState);
 check_value(Value, [{?ALLOF, Schemas} | Attrs], State) ->
   NewState = check_all_of(Value, Schemas, State),
-  check_value(Value, Attrs, NewState);
+  check_value(Attrs, NewState);
 check_value(Value, [{?ANYOF, Schemas} | Attrs], State) ->
   NewState = check_any_of(Value, Schemas, State),
-  check_value(Value, Attrs, NewState);
+  check_value(Attrs, NewState);
 check_value(Value, [{?ONEOF, Schemas} | Attrs], State) ->
   NewState = check_one_of(Value, Schemas, State),
-  check_value(Value, Attrs, NewState);
+  check_value(Attrs, NewState);
 check_value(Value, [{?NOT, Schema} | Attrs], State) ->
   NewState = check_not(Value, canonical(Schema), State),
   check_value(Value, Attrs, NewState);
@@ -295,6 +296,12 @@ check_value(Value, [_Attr | Attrs], State) ->
   check_value(Value, Attrs, State).
 
 %%% Internal functions
+%% @doc Continues validation with updated value
+%% @private
+check_value(Attrs, State) ->
+  V = jesse_state:get_current_path_value(State),
+  check_value(V, Attrs, State).
+
 %% @doc Adds Property to the current path and checks the value
 %% using jesse_schema_validator:validate_with_state/3.
 %% @private
@@ -388,16 +395,20 @@ wrong_type(Value, State) ->
 check_properties(Value, Properties, State) ->
   TmpState
     = lists:foldl( fun({PropertyName, PropertySchema}, CurrentState) ->
+                       CanonicalSchema = canonical(PropertySchema),
                        case get_value(PropertyName, Value) of
                          ?not_found ->
-                           CurrentState;
+                           case get_value(?DEFAULT, CanonicalSchema) of
+                             ?not_found -> CurrentState;
+                             Default -> check_default(PropertyName, CanonicalSchema, Default, CurrentState)
+                           end;
                          Property ->
                            NewState = set_current_schema(
                                         CurrentState
-                                       , canonical(PropertySchema)),
+                                       , CanonicalSchema),
                            check_value( PropertyName
                                       , Property
-                                      , canonical(PropertySchema)
+                                      , CanonicalSchema
                                       , NewState
                                       )
                        end
@@ -967,8 +978,19 @@ check_format(Value, _Format = <<"uri">>, State) when is_binary(Value) ->
   State;
 check_format(Value, <<"uri-reference">>, State) when is_binary(Value) ->
   uri_reference(Value, State);
-check_format(_Value, _Format, State) ->
-  State.
+check_format(Value, Format, State) ->
+  maybe_check_external_format(Value, Format, State).
+
+maybe_check_external_format(Value, Format, State) ->
+  maybe_check_external_format(Value, Format, State, jesse_state:get_external_format_validator(State)).
+
+maybe_check_external_format(_Value, _Format, State, undefined) ->
+  State;
+maybe_check_external_format(Value, Format, State, Fun) ->
+  case Fun(Value, Format) of
+    true -> State;
+    false -> handle_data_invalid(?wrong_format, Value, State)
+  end.
 
 -ifdef(OTP_RELEASE).
 uri_reference(Value, State) when is_binary(Value) ->
@@ -1141,14 +1163,17 @@ check_any_of_(Value, [Schema | Schemas], State, Errors) ->
 %%
 %% @private
 check_one_of(Value, [_ | _] = Schemas, State) ->
-  check_one_of_(Value, Schemas, State, 0, []);
+  ErrorsBefore = jesse_state:get_error_list(State),
+  NewState = check_one_of_(Value, Schemas, jesse_state:set_error_list(State, []), 0, []),
+  ErrorsAfter = jesse_state:get_error_list(NewState),
+  jesse_state:set_error_list(NewState, ErrorsBefore ++ ErrorsAfter);
 check_one_of(_Value, _InvalidSchemas, State) ->
   handle_schema_invalid(?wrong_one_of_schema_array, State).
 
 check_one_of_(_Value, [], State, 1, _Errors) ->
-  State;
+  jesse_state:set_error_list(State, []);
 check_one_of_(Value, [], State, 0, Errors) ->
-  handle_data_invalid({?not_one_schema_valid, Errors}, Value, State);
+  handle_data_invalid({?not_one_schema_valid, Errors}, Value, jesse_state:set_error_list(State, []));
 check_one_of_(Value, _Schemas, State, Valid, _Errors) when Valid > 1 ->
   handle_data_invalid(?more_than_one_schema_valid, Value, State);
 check_one_of_(Value, [Schema | Schemas], State, Valid, Errors) ->
@@ -1245,6 +1270,9 @@ undo_resolve_ref(State, OriginalState) ->
 get_value(Key, Schema) ->
   jesse_json_path:value(Key, Schema, ?not_found).
 
+get_value(Key, Schema, Default) ->
+  jesse_json_path:value(Key, Schema, Default).
+
 %% @private
 unwrap(Value) ->
   jesse_json_path:unwrap_value(Value).
@@ -1321,3 +1349,41 @@ shortest(X, Y) when length(X) < length(Y) ->
   X;
 shortest(_, Y) ->
   Y.
+
+set_value(PropertyName, Value, State) ->
+  Path = lists:reverse([PropertyName] ++ jesse_state:get_current_path(State)),
+  jesse_state:set_value(State, Path, Value).
+
+check_default_for_type(Default, State) ->
+  jesse_state:validator_option('use_defaults', State, false)
+    andalso (not jesse_lib:is_json_object(Default)
+             orelse jesse_state:validator_option('apply_defaults_to_empty_objects', State, false)
+             orelse not jesse_lib:is_json_object_empty(Default)).
+
+%% @private
+check_default(PropertyName, PropertySchema, Default, State) ->
+  Type = get_value(?TYPE, PropertySchema, ?not_found),
+  case is_valid_default(Type, Default, State) of
+    true -> set_default(PropertyName, PropertySchema, Default, State);
+    false -> State
+  end.
+
+is_valid_default(?not_found, _Default, _State) -> false;
+is_valid_default(Type, Default, State)
+  when is_binary(Type) ->
+  check_default_for_type(Default, State)
+    andalso is_type_valid(Default, Type);
+is_valid_default(Types, Default, State)
+  when is_list(Types) ->
+  check_default_for_type(Default, State)
+    andalso lists:any(fun(Type) -> is_type_valid(Default, Type) end, Types);
+is_valid_default(_, _Default, _State) -> false.
+
+%% @private
+set_default(PropertyName, PropertySchema, Default, State) ->
+  State1 = set_value(PropertyName, Default, State),
+  State2 = add_to_path(State1, PropertyName),
+  case validate_schema(Default, PropertySchema, State2) of
+    {true, State4} -> jesse_state:remove_last_from_path(State4);
+    _ -> State
+  end.
